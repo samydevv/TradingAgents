@@ -82,7 +82,10 @@ def invoke_structured_or_freetext(
     for attempt in range(1, 4):
         try:
             response = plain_llm.invoke(prompt)
-            content = response.content if response.content is not None else ""
+            if response is None:
+                content = ""
+            else:
+                content = response.content if response.content is not None else ""
             return content
         except Exception as exc:
             last_exc = exc

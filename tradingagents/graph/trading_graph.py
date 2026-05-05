@@ -409,21 +409,24 @@ class TradingAgentsGraph:
             json.dump(self.log_states_dict[str(trade_date)], f, indent=4)
 
         # STATS-01: persist run metadata for observability / backtesting audits.
-        from tradingagents.agents.utils.rating import parse_rating
-        metadata = {
-            "ticker": self.ticker,
-            "trade_date": str(trade_date),
-            "rating": parse_rating(final_state.get("final_trade_decision", "")),
-            "provider": self.config.get("llm_provider", ""),
-            "deep_think_llm": self.config.get("deep_think_llm", ""),
-            "quick_think_llm": self.config.get("quick_think_llm", ""),
-            "max_debate_rounds": self.config.get("max_debate_rounds"),
-            "max_risk_discuss_rounds": self.config.get("max_risk_discuss_rounds"),
-            "timestamp": datetime.utcnow().isoformat() + "Z",
-        }
-        meta_path = directory / f"run_metadata_{safe_date}.json"
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(metadata, f, indent=4)
+        try:
+            from tradingagents.agents.utils.rating import parse_rating
+            metadata = {
+                "ticker": self.ticker,
+                "trade_date": str(trade_date),
+                "rating": parse_rating(final_state.get("final_trade_decision", "")),
+                "provider": self.config.get("llm_provider", ""),
+                "deep_think_llm": self.config.get("deep_think_llm", ""),
+                "quick_think_llm": self.config.get("quick_think_llm", ""),
+                "max_debate_rounds": self.config.get("max_debate_rounds"),
+                "max_risk_discuss_rounds": self.config.get("max_risk_discuss_rounds"),
+                "timestamp": datetime.utcnow().isoformat() + "Z",
+            }
+            meta_path = directory / f"run_metadata_{safe_date}.json"
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(metadata, f, indent=4)
+        except Exception as exc:
+            logger.warning("Could not write run metadata for %s on %s: %s", self.ticker, trade_date, exc)
 
     def process_signal(self, full_signal):
         """Process a signal to extract the core decision."""

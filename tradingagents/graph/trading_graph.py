@@ -2,10 +2,21 @@
 
 import logging
 import os
+import re
 from pathlib import Path
 import json
 from datetime import datetime, timedelta
 from typing import Dict, Any, Tuple, List, Optional
+
+_SAFE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _safe_date_component(date_str: str) -> str:
+    """Return date_str if it matches YYYY-MM-DD, else sanitize to prevent path traversal."""
+    s = str(date_str)
+    if _SAFE_DATE_RE.match(s):
+        return s
+    return re.sub(r"[^0-9\-]", "_", s)
 
 import yfinance as yf
 
@@ -286,9 +297,7 @@ class TradingAgentsGraph:
                 self.config["data_cache_dir"], company_name, str(trade_date)
             )
             if step is not None:
-                logger.info(
-                    "Resuming from step %d for %s on %s", step, company_name, trade_date
-                )
+                logger.info("Resuming from step %d for %s on %s", step, company_name, trade_date)
             else:
                 logger.info("Starting fresh for %s on %s", company_name, trade_date)
 
@@ -310,21 +319,32 @@ class TradingAgentsGraph:
         args = self.propagator.get_graph_args()
 
         # Inject thread_id so same ticker+date resumes, different date starts fresh.
-        if self.config.get("checkpoint_enabled"):
+        checkpoint_enabled = self.config.get("checkpoint_enabled")
+        resume = False
+        if checkpoint_enabled:
             tid = thread_id(company_name, str(trade_date))
             args.setdefault("config", {}).setdefault("configurable", {})["thread_id"] = tid
+            step = checkpoint_step(
+                self.config["data_cache_dir"], company_name, str(trade_date)
+            )
+            resume = step is not None
+
+        # When resuming LangGraph needs None as input so it replays from checkpoint.
+        invoke_state = None if resume else init_agent_state
 
         if self.debug:
             trace = []
-            for chunk in self.graph.stream(init_agent_state, **args):
+            for chunk in self.graph.stream(invoke_state, **args):
                 if len(chunk["messages"]) == 0:
                     pass
                 else:
                     chunk["messages"][-1].pretty_print()
                     trace.append(chunk)
+            if not trace:
+                raise RuntimeError("Graph stream produced no output chunks")
             final_state = trace[-1]
         else:
-            final_state = self.graph.invoke(init_agent_state, **args)
+            final_state = self.graph.invoke(invoke_state, **args)
 
         # Store current state for reflection.
         self.curr_state = final_state
@@ -336,7 +356,7 @@ class TradingAgentsGraph:
         self.memory_log.store_decision(
             ticker=company_name,
             trade_date=trade_date,
-            final_trade_decision=final_state["final_trade_decision"],
+            final_trade_decision=final_state.get("final_trade_decision", ""),
         )
 
         # Clear checkpoint on successful completion to avoid stale state.
@@ -345,49 +365,65 @@ class TradingAgentsGraph:
                 self.config["data_cache_dir"], company_name, str(trade_date)
             )
 
-        return final_state, self.process_signal(final_state["final_trade_decision"])
+        return final_state, self.process_signal(final_state.get("final_trade_decision", ""))
 
     def _log_state(self, trade_date, final_state):
         """Log the final state to a JSON file."""
+        ids = final_state.get("investment_debate_state") or {}
+        rds = final_state.get("risk_debate_state") or {}
         self.log_states_dict[str(trade_date)] = {
-            "company_of_interest": final_state["company_of_interest"],
-            "trade_date": final_state["trade_date"],
-            "market_report": final_state["market_report"],
-            "sentiment_report": final_state["sentiment_report"],
-            "news_report": final_state["news_report"],
-            "fundamentals_report": final_state["fundamentals_report"],
+            "company_of_interest": final_state.get("company_of_interest", ""),
+            "trade_date": final_state.get("trade_date", ""),
+            "market_report": final_state.get("market_report", ""),
+            "sentiment_report": final_state.get("sentiment_report", ""),
+            "news_report": final_state.get("news_report", ""),
+            "fundamentals_report": final_state.get("fundamentals_report", ""),
             "investment_debate_state": {
-                "bull_history": final_state["investment_debate_state"]["bull_history"],
-                "bear_history": final_state["investment_debate_state"]["bear_history"],
-                "history": final_state["investment_debate_state"]["history"],
-                "current_response": final_state["investment_debate_state"][
-                    "current_response"
-                ],
-                "judge_decision": final_state["investment_debate_state"][
-                    "judge_decision"
-                ],
+                "bull_history": ids.get("bull_history", ""),
+                "bear_history": ids.get("bear_history", ""),
+                "history": ids.get("history", ""),
+                "current_response": ids.get("current_response", ""),
+                "judge_decision": ids.get("judge_decision", ""),
             },
-            "trader_investment_decision": final_state["trader_investment_plan"],
+            "trader_investment_decision": final_state.get("trader_investment_plan", ""),
             "risk_debate_state": {
-                "aggressive_history": final_state["risk_debate_state"]["aggressive_history"],
-                "conservative_history": final_state["risk_debate_state"]["conservative_history"],
-                "neutral_history": final_state["risk_debate_state"]["neutral_history"],
-                "history": final_state["risk_debate_state"]["history"],
-                "judge_decision": final_state["risk_debate_state"]["judge_decision"],
+                "aggressive_history": rds.get("aggressive_history", ""),
+                "conservative_history": rds.get("conservative_history", ""),
+                "neutral_history": rds.get("neutral_history", ""),
+                "history": rds.get("history", ""),
+                "judge_decision": rds.get("judge_decision", ""),
             },
-            "investment_plan": final_state["investment_plan"],
-            "final_trade_decision": final_state["final_trade_decision"],
+            "investment_plan": final_state.get("investment_plan", ""),
+            "final_trade_decision": final_state.get("final_trade_decision", ""),
         }
 
         # Save to file. Reject ticker values that would escape the
         # results directory when joined as a path component.
         safe_ticker = safe_ticker_component(self.ticker)
+        safe_date = _safe_date_component(str(trade_date))
         directory = Path(self.config["results_dir"]) / safe_ticker / "TradingAgentsStrategy_logs"
         directory.mkdir(parents=True, exist_ok=True)
 
-        log_path = directory / f"full_states_log_{trade_date}.json"
+        log_path = directory / f"full_states_log_{safe_date}.json"
         with open(log_path, "w", encoding="utf-8") as f:
             json.dump(self.log_states_dict[str(trade_date)], f, indent=4)
+
+        # STATS-01: persist run metadata for observability / backtesting audits.
+        from tradingagents.agents.utils.rating import parse_rating
+        metadata = {
+            "ticker": self.ticker,
+            "trade_date": str(trade_date),
+            "rating": parse_rating(final_state.get("final_trade_decision", "")),
+            "provider": self.config.get("llm_provider", ""),
+            "deep_think_llm": self.config.get("deep_think_llm", ""),
+            "quick_think_llm": self.config.get("quick_think_llm", ""),
+            "max_debate_rounds": self.config.get("max_debate_rounds"),
+            "max_risk_discuss_rounds": self.config.get("max_risk_discuss_rounds"),
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        }
+        meta_path = directory / f"run_metadata_{safe_date}.json"
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(metadata, f, indent=4)
 
     def process_signal(self, full_signal):
         """Process a signal to extract the core decision."""

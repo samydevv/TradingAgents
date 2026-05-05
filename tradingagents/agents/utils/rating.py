@@ -11,9 +11,11 @@ Centralising it here avoids drift between those call sites.
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Tuple
 
+logger = logging.getLogger(__name__)
 
 # Canonical, ordered 5-tier scale (most bullish to most bearish).
 RATINGS_5_TIER: Tuple[str, ...] = (
@@ -22,29 +24,25 @@ RATINGS_5_TIER: Tuple[str, ...] = (
 
 _RATING_SET = {r.lower() for r in RATINGS_5_TIER}
 
-# Matches "Rating: X" / "rating - X" / "Rating: **X**" — tolerates markdown
-# bold wrappers and either a colon or hyphen separator.
-_RATING_LABEL_RE = re.compile(r"rating.*?[:\-][\s*]*(\w+)", re.IGNORECASE)
+# Anchored per-line match: optional numbering/bold, then "Rating:", then the word.
+# Prevents false positives from prose like "a buy rating on the stock".
+_RATING_LABEL_RE = re.compile(
+    r"^\s*(?:\d+\.\s*)?(?:\*{1,2})?\s*rating\s*(?:\*{1,2})?\s*[:\-]\s*(?:\*{1,2})?\s*(\w+)",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 
 def parse_rating(text: str, default: str = "Hold") -> str:
-    """Heuristically extract a 5-tier rating from prose text.
+    """Heuristically extract a 5-tier rating from an explicit 'Rating: X' label.
 
-    Two-pass strategy:
-    1. Look for an explicit "Rating: X" label (tolerant of markdown bold).
-    2. Fall back to the first 5-tier rating word found anywhere in the text.
-
-    Returns a Title-cased rating string, or ``default`` if no rating word appears.
+    Returns a Title-cased rating string, or ``default`` if no label is found.
     """
-    for line in text.splitlines():
-        m = _RATING_LABEL_RE.search(line)
-        if m and m.group(1).lower() in _RATING_SET:
-            return m.group(1).capitalize()
+    if not text:
+        return default
 
-    for line in text.splitlines():
-        for word in line.lower().split():
-            clean = word.strip("*:.,")
-            if clean in _RATING_SET:
-                return clean.capitalize()
+    m = _RATING_LABEL_RE.search(text)
+    if m and m.group(1).lower() in _RATING_SET:
+        return m.group(1).capitalize()
 
+    logger.warning("parse_rating: no explicit Rating label found; returning default %r", default)
     return default

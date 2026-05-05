@@ -21,6 +21,15 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Optional, TypeVar
 
+
+def _is_retryable(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    non_retryable = ("api key", "authentication", "invalid", "not found", "400", "401", "403")
+    retryable = ("rate limit", "429", "timeout", "connection", "temporarily", "overloaded", "503", "502")
+    if any(k in msg for k in non_retryable):
+        return False
+    return any(k in msg for k in retryable)
+
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
@@ -69,5 +78,25 @@ def invoke_structured_or_freetext(
                 agent_name, exc,
             )
 
-    response = plain_llm.invoke(prompt)
-    return response.content
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            response = plain_llm.invoke(prompt)
+            content = response.content if response.content is not None else ""
+            return content
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 3 and _is_retryable(exc):
+                import time
+                wait = 2 ** (attempt - 1)
+                logger.warning(
+                    "%s: LLM call failed (attempt %d/3), retrying in %ds: %s",
+                    agent_name, attempt, wait, exc,
+                )
+                time.sleep(wait)
+            else:
+                break
+
+    raise RuntimeError(
+        f"{agent_name}: free-text fallback failed after 3 attempts"
+    ) from last_exc
